@@ -67,7 +67,8 @@ The entry is a Cordis plugin (`name`, `inject`, `apply`) and also exports a defa
 mount's flat knobs:
 `barBytes`, `floorBytes`, `episodeNoNewPathSteps`, `sealMaxLatencyTurns`, `minCutFreedBytes`,
 `enforcement`, `recordName`, `anchors`, `judgeTimeoutMs`, `crematorStorageRoot`,
-`contextWindowTokens`, `pruneThresholdTokens`, `nativeCompactionBackstop`, `entryAskTrigger`,
+`contextWindowTokens`, `pruneThresholdTokens`, `pruneMinRearmGainRatio`,
+`nativeCompactionBackstop`, `entryAskTrigger`,
 `entryAskGrammar`, `pruneAskGrammar`, `entryAskBatchSize`, `dedupeSupersededByReread`,
 `dedupeCallEcho`.
 
@@ -87,6 +88,13 @@ Defaults that matter: `barBytes` 512 (ADR-0051), `enforcement` `apply` (ADR-0008
 the explicit opt-out), `entryAskGrammar` `jsonl-20`, `pruneAskGrammar` `nokeepall` (ADR-0056), and
 `nativeCompactionBackstop` `true`. `contextWindowTokens` is the host window the apply leg plans
 against; `pruneThresholdTokens` is the absolute depth bar (test value 60,000) and requires the window.
+The shipped DSH bundle sets `pruneMinRearmGainRatio: 0.05`. When an applied pass reduces the
+estimated request by less than this fraction, dipping below the bar no longer lets the next
+crossing trigger another automatic pass. The trigger still re-arms after one existing bar of
+growth from its post-pass baseline (e.g. 59,400 + 60,000 = 119,400), subject to the host-window
+guard. The setting accepts 0–1; 0 disables it and is the default when omitted from a custom
+row. Manual `/cremate` still runs, and native compaction still resets the latch when the
+backstop is on.
 `entryAskTrigger` defaults to `{ mode: "off" }`: the per-result entry ask is retired (ADR-0050), and
 the entry seam stays for compatibility. An explicit `{ mode: "count" }` selects the retired
 per-result cadence; `entryAskBatchSize` applies only on that path.

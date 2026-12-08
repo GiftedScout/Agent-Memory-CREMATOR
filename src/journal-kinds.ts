@@ -40,7 +40,7 @@ export const CREMATOR_JOURNAL_KINDS = [
   // storage (ADR-0013)
   'storage-plan', 'storage-retry', 'storage-recovered', 'storage-unavailable',
   // the prune pass (ISSUE-022; ADR-0028: the ONE table ask left)
-  'prune-requested', 'prune-off', 'prune-unseeded', 'prune-plan', 'prune-seed',
+  'prune-rearm-gain', 'prune-requested', 'prune-off', 'prune-unseeded', 'prune-plan', 'prune-seed',
   'prune-seed-refused', 'prune-send-refused', 'prune-skip', 'prune-table',
   // a unit the two retention rules keep out of the pass (ISSUE-519): `reason`
   // is `recall-answer-retained` for the recall tool's own answer, or

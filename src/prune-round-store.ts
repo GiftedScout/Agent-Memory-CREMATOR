@@ -389,18 +389,24 @@ function triggerOf(doc: Record<string, unknown>, journal: MountJournal | undefin
     return null;
   }
   const state = trigger as { readonly lastFireUsage?: unknown;
-    readonly belowSinceFire?: unknown; readonly baselinePending?: unknown };
+    readonly belowSinceFire?: unknown; readonly baselinePending?: unknown;
+    readonly growthOnly?: unknown; readonly growthOnlyRoute?: unknown };
   const usage = state.lastFireUsage;
   const validUsage = usage === null
     || (typeof usage === 'number' && Number.isSafeInteger(usage) && usage >= 0);
   if (!validUsage || typeof state.belowSinceFire !== 'boolean'
-    || typeof state.baselinePending !== 'boolean') {
+    || typeof state.baselinePending !== 'boolean'
+    || (state.growthOnlyRoute !== undefined && typeof state.growthOnlyRoute !== 'string')
+    || (state.growthOnly !== undefined && state.growthOnly !== true)
+    || (state.growthOnly === true && !state.baselinePending && usage === null)) {
     nameReadRefusal(journal, sessionId, 'trigger',
       'the trigger record is structurally invalid; reading it as absent');
     return null;
   }
   return { lastFireUsage: usage, belowSinceFire: state.belowSinceFire,
-    baselinePending: state.baselinePending };
+    baselinePending: state.baselinePending,
+    ...(state.growthOnly === true ? { growthOnly: true } : {}),
+    ...(typeof state.growthOnlyRoute === 'string' ? { growthOnlyRoute: state.growthOnlyRoute } : {}) };
 }
 
 /**

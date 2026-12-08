@@ -29,6 +29,8 @@
  *       has been below the bar since the last fire (a crossing), or it has grown
  *       by at least one re-arm delta since the baseline the last pass left. The
  *       delta is the explicit bar when one is configured, else half the window.
+ *       A mount can opt a completed pass into growth-only re-arm, so even a
+ *       below-bar post-removal reading must grow by the full delta;
  *       The baseline after a pass is the pass's own post-removal reading — the
  *       first observation after it (ADR-0050 Amendment 2026-11-18): a pass at
  *       254 000 that removes 40 000 re-fires at 274 000, not 314 000;
@@ -72,13 +74,15 @@ export function resolvePruneThresholdTokens(value: unknown): number | null {
 /**
  * The latch's whole session-local state (ISSUE-336), in the plain shape a
  * mount persists beside the session's ledger and reads back on a remount.
- * The trigger stays pure: it exports and accepts the numbers; the mount owns
- * the file they live in.
+ * The trigger stays pure: it exports and accepts the state; the mount owns
+ * the file it lives in.
  */
 export interface PruneWindowTriggerState {
   readonly lastFireUsage: number | null;
   readonly belowSinceFire: boolean;
   readonly baselinePending: boolean;
+  readonly growthOnly?: true;
+  readonly growthOnlyRoute?: string;
 }
 
 /**
@@ -108,6 +112,9 @@ export class PruneWindowTrigger {
    * and becomes the baseline without firing (ADR-0050 Amendment 2026-11-18).
    */
   private baselinePending = false;
+  /** True when the last pass requires a full growth delta even below the bar. */
+  private growthOnly = false;
+  private growthOnlyRoute: string | undefined;
 
   constructor(windowTokens: number | null, thresholdTokens?: number | null) {
     this.windowTokens = resolveContextWindowTokens(windowTokens);
@@ -133,6 +140,8 @@ export class PruneWindowTrigger {
    * switch rather than from a stale baseline.
    */
   noteColdBoundary(): void {
+    this.growthOnly = false;
+    this.growthOnlyRoute = undefined;
     this.lastFireUsage = null;
     this.belowSinceFire = false;
     this.baselinePending = true;
@@ -188,7 +197,8 @@ export class PruneWindowTrigger {
    * observations only mark the excursion (a later crossing fires). At or above
    * the bar, a fire needs either that excursion, no baseline at all (the
    * session's first crossing), or one re-arm delta of growth since the
-   * baseline. A fire moves the baseline to this observation. At or above 75%
+   * baseline. Growth-only re-arm allows only the last of these. A fire moves
+   * the baseline to this observation. At or above 75%
    * of the host window nothing fires: the host's compaction is imminent, so
    * the ask would be wasted (ADR-0050 Amendment 2026-11-18, second).
    */
@@ -198,19 +208,22 @@ export class PruneWindowTrigger {
     if (this.baselinePending) {
       this.baselinePending = false;
       this.lastFireUsage = estimatedTokens;
-      this.belowSinceFire = estimatedTokens < threshold;
+      this.belowSinceFire = !this.growthOnly && estimatedTokens < threshold;
       return false;
     }
     const skipAt = this.skipThreshold;
     if (skipAt !== null && estimatedTokens >= skipAt) return false;
     if (estimatedTokens < threshold) {
-      this.belowSinceFire = true;
+      if (!this.growthOnly) this.belowSinceFire = true;
       return false;
     }
     const delta = this.rearmDelta;
     const grew = this.lastFireUsage !== null && delta !== null
       && estimatedTokens >= this.lastFireUsage + delta;
-    if (!this.belowSinceFire && this.lastFireUsage !== null && !grew) return false;
+    const crossed = !this.growthOnly && (this.belowSinceFire || this.lastFireUsage === null);
+    if (!crossed && !grew) return false;
+    this.growthOnly = false;
+    this.growthOnlyRoute = undefined;
     this.belowSinceFire = false;
     this.lastFireUsage = estimatedTokens;
     return true;
@@ -222,10 +235,16 @@ export class PruneWindowTrigger {
    * baseline; the next fire needs one re-arm delta of NEW growth above it, or
    * a below-bar excursion (ADR-0050 Amendment 2026-11-18). A pass that refused
    * or threw leaves the surface unchanged, so the same rule holds: the next
-   * reading describes what is actually in the context now.
+   * reading describes what is actually in the context now. With `growthOnly`,
+   * a below-bar excursion cannot re-arm the latch; the delta is required.
    */
-  notePassCompleted(): void {
-    if (this.threshold === null) return;
+  notePassCompleted(growthOnly = false, growthOnlyRoute?: string): void {
+    if (this.threshold === null) {
+      if (!growthOnly) this.growthOnly = false;
+      return;
+    }
+    this.growthOnly = growthOnly;
+    this.growthOnlyRoute = growthOnly ? growthOnlyRoute : undefined;
     this.baselinePending = true;
   }
 
@@ -244,6 +263,8 @@ export class PruneWindowTrigger {
    */
   notePassSkipped(): void {
     if (this.threshold === null) return;
+    this.growthOnly = false;
+    this.growthOnlyRoute = undefined;
     this.lastFireUsage = null;
   }
 
@@ -255,6 +276,8 @@ export class PruneWindowTrigger {
    * backstop — native compaction is observed, never suppressed by this module.
    */
   noteNativeCompaction(): void {
+    this.growthOnly = false;
+    this.growthOnlyRoute = undefined;
     if (this.threshold === null) return;
     this.baselinePending = false;
     this.lastFireUsage = null;
@@ -262,15 +285,17 @@ export class PruneWindowTrigger {
   }
 
   /**
-   * The state a remount restores (ISSUE-336): the baseline, the excursion mark
-   * and the pending post-pass baseline. Plain numbers, no I/O — the mount
-   * writes them beside the session's ledger and reads them back on restart.
+   * The state a remount restores (ISSUE-336): the baseline, the excursion mark,
+   * the pending post-pass baseline and any growth-only re-arm. The mount
+   * writes this state beside the session's ledger and reads it back on restart.
    */
   snapshot(): PruneWindowTriggerState {
     return {
       lastFireUsage: this.lastFireUsage,
       belowSinceFire: this.belowSinceFire,
       baselinePending: this.baselinePending,
+      ...(this.growthOnly ? { growthOnly: true } : {}),
+      ...(this.growthOnlyRoute === undefined ? {} : { growthOnlyRoute: this.growthOnlyRoute }),
     };
   }
 
@@ -281,7 +306,7 @@ export class PruneWindowTrigger {
    * hands garbage here.
    */
   restore(state: PruneWindowTriggerState): void {
-    const { lastFireUsage, belowSinceFire, baselinePending } = state;
+    const { lastFireUsage, belowSinceFire, baselinePending, growthOnly, growthOnlyRoute } = state;
     if (lastFireUsage !== null
       && (typeof lastFireUsage !== 'number' || !Number.isSafeInteger(lastFireUsage)
         || lastFireUsage < 0)) {
@@ -294,8 +319,19 @@ export class PruneWindowTrigger {
     if (typeof baselinePending !== 'boolean') {
       throw new Error('cremator: trigger state baselinePending must be a boolean');
     }
+    if (growthOnly !== undefined && growthOnly !== true) {
+      throw new Error('cremator: trigger state growthOnly must be absent or true');
+    }
+    if (growthOnlyRoute !== undefined && typeof growthOnlyRoute !== 'string') {
+      throw new Error('cremator: trigger state growthOnlyRoute must be a string');
+    }
+    if (growthOnly && !baselinePending && lastFireUsage === null) {
+      throw new Error('cremator: a growth-only trigger state requires a baseline or pending reading');
+    }
     this.lastFireUsage = lastFireUsage;
     this.belowSinceFire = belowSinceFire;
     this.baselinePending = baselinePending;
+    this.growthOnly = growthOnly === true;
+    this.growthOnlyRoute = growthOnly === true ? growthOnlyRoute : undefined;
   }
 }

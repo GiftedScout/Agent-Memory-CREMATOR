@@ -35,6 +35,33 @@ test("a skipped post-pass baseline still re-arms through a below-bar excursion",
   assert.equal(trigger.observe(20_000), true, "the next crossing fires without a full bar");
 });
 
+test("a growth-only pass needs a full delta even when its baseline is below the bar", () => {
+  const trigger = new PruneWindowTrigger(400_000, 60_000);
+  assert.equal(trigger.observe(60_000), true);
+  trigger.notePassCompleted(true);
+  assert.equal(trigger.observe(59_400), false, "record the post-pass baseline");
+  assert.equal(trigger.observe(60_000), false, "crossing the bar is not enough");
+  assert.equal(trigger.observe(58_000), false, "a later dip cannot re-arm the crossing");
+  assert.equal(trigger.observe(60_000), false);
+  assert.equal(trigger.observe(119_399), false, "one token short of a full delta");
+  assert.equal(trigger.observe(119_400), true, "a full delta above 59,400 fires");
+  assert.deepEqual(trigger.snapshot(),
+    { lastFireUsage: 119_400, belowSinceFire: false, baselinePending: false });
+  assert.equal(trigger.observe(59_400), false);
+  assert.equal(trigger.observe(60_000), true, "the fire restores ordinary crossing behavior");
+});
+
+test("the skip line still guards a growth-only re-arm", () => {
+  const trigger = new PruneWindowTrigger(159_200, 60_000);
+  trigger.notePassCompleted(true);
+  assert.equal(trigger.observe(59_400), false);
+  assert.equal(trigger.skipThreshold, 119_400);
+  assert.equal(trigger.observe(119_400), false, "the full delta lands at the skip line");
+  assert.equal(trigger.snapshot().growthOnly, true, "the skipped observation is not a fire");
+  trigger.setWindowTokens(160_000);
+  assert.equal(trigger.observe(119_400), true, "the same reading is now under the skip line");
+});
+
 // ISSUE-336: the latch state survives a restart. The trigger stays pure — it
 // exports and accepts the numbers; the mount owns the file they live in.
 
@@ -58,6 +85,28 @@ test("a restarted latch rehydrates its post-pass baseline", () => {
     "a fresh latch with no state re-asks immediately");
 });
 
+test("remounts preserve growth-only re-arm before and after the baseline arrives", () => {
+  const before = new PruneWindowTrigger(400_000, 60_000);
+  assert.equal(before.observe(60_000), true);
+  before.notePassCompleted(true);
+  const pending = before.snapshot();
+  assert.equal(pending.growthOnly, true);
+  assert.equal(pending.baselinePending, true);
+
+  const after = new PruneWindowTrigger(400_000, 60_000);
+  after.restore(pending);
+  assert.equal(after.observe(59_400), false);
+  assert.equal(after.observe(60_000), false);
+  const established = after.snapshot();
+  assert.deepEqual(established,
+    { lastFireUsage: 59_400, belowSinceFire: false, baselinePending: false, growthOnly: true });
+
+  const restored = new PruneWindowTrigger(400_000, 60_000);
+  restored.restore(established);
+  assert.equal(restored.observe(60_000), false);
+  assert.equal(restored.observe(119_400), true);
+});
+
 test("the snapshot carries the excursion mark; restore refuses garbage by name", () => {
   const trigger = new PruneWindowTrigger(400_000, 60_000);
   assert.equal(trigger.observe(60_000), true);
@@ -78,7 +127,27 @@ test("the snapshot carries the excursion mark; restore refuses garbage by name",
   assert.throws(() => restored.restore(
     { lastFireUsage: null, belowSinceFire: false, baselinePending: 1 } as never),
   /baselinePending/u);
+  assert.throws(() => restored.restore(
+    { lastFireUsage: null, belowSinceFire: false, baselinePending: false, growthOnly: false } as never),
+  /growthOnly/u);
 });
+
+for (const method of ["notePassCompleted", "noteColdBoundary", "noteNativeCompaction"] as const) {
+  test(`${method} clears growth-only re-arm`, () => {
+    const trigger = new PruneWindowTrigger(400_000, 60_000);
+    assert.equal(trigger.observe(60_000), true);
+    trigger.notePassCompleted(true);
+    assert.equal(trigger.observe(59_400), false);
+    assert.equal(trigger.observe(60_000), false);
+
+    trigger[method]();
+    assert.equal(Object.hasOwn(trigger.snapshot(), "growthOnly"), false);
+    if (method !== "noteNativeCompaction") {
+      assert.equal(trigger.observe(59_400), false, "use the first reading as the new baseline");
+    }
+    assert.equal(trigger.observe(60_000), true, "the bar can fire without a full growth delta");
+  });
+}
 
 // ADR-0071/0070: the mount may resolve the window after the session opened,
 // and a routed-model change re-arms the latch without firing a pass.

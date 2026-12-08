@@ -176,7 +176,7 @@ function collector(): { records: { kind: string; [field: string]: unknown }[];
 async function mounted(params: {
   id: string; answer?: string; window?: number | null; bar?: number; root?: string;
   seedTurnCount?: number; backstop?: boolean; enforcement?: 'apply' | 'record-only';
-  mainSystem?: string; capture?: boolean; windowFromHost?: number;
+  mainSystem?: string; capture?: boolean; windowFromHost?: number; minRearmGainRatio?: number;
 }) {
   const session = fakeSession(params.id);
   if (params.seedTurnCount === undefined) seedFixture(session);
@@ -201,6 +201,8 @@ async function mounted(params: {
     config: resolvePluginConfig({ barBytes: 64,
       ...(params.window === undefined ? {} : { contextWindowTokens: params.window }),
       ...(params.bar === undefined ? {} : { pruneThresholdTokens: params.bar }),
+      ...(params.minRearmGainRatio === undefined ? {}
+        : { pruneMinRearmGainRatio: params.minRearmGainRatio }),
       ...(params.enforcement === undefined ? {} : { enforcement: params.enforcement }),
       ...(params.backstop === undefined ? {} : { nativeCompactionBackstop: params.backstop }) },
     { hostModelInfo: params.windowFromHost !== undefined }),
@@ -525,6 +527,77 @@ test('a corrupt round file reads as 0 and never as garbage', async () => {
     assert.deepEqual(journaled, [], 'a good write journals nothing');
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an applied low-gain pass records its gain and durably requires a full bar of growth', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'racoons-prune-low-gain-'));
+  const env = await mounted({ id: 's-low-gain', root, window: 225_000, bar: 60_000,
+    minRearmGainRatio: 0.05, mainSystem: 'system instructions '.repeat(500),
+    answer: '{"2":{"forgetall":true,"summary":"an old read"}}' });
+  try {
+    await env.mount.runPrune(env.session);
+    assert.equal(env.records.records.find(record => record.kind === 'prune-apply')?.['status'],
+      'applied');
+    const gain = env.records.records.find(record => record.kind === 'prune-rearm-gain');
+    assert.ok(gain);
+    assert.equal(gain['growthOnly'], true);
+    assert.ok(typeof gain['gainRatio'] === 'number' && gain['gainRatio'] < 0.05);
+    const { readPruneTriggerState } = await import('../src/prune-round-store.js');
+    const dir = join(root, 'sessions', env.session.id);
+    const state = readPruneTriggerState({ databasePath: join(dir, 'ledger.sqlite'),
+      blobRoot: join(dir, 'blobs') });
+    assert.ok(state);
+    assert.equal(state.growthOnly, true);
+    assert.equal(state.baselinePending, true);
+    env.entry.billedPromptTokens = 59_400;
+    await env.mount.runStep(env.session, { turn: 4, step: 1 });
+    const observed = readPruneTriggerState({ databasePath: join(dir, 'ledger.sqlite'),
+      blobRoot: join(dir, 'blobs') });
+    assert.ok(observed);
+    assert.equal(observed.growthOnly, true);
+    assert.equal(observed.baselinePending, true,
+      'a stale billed value cannot become the post-prune baseline before fresh usage arrives');
+    assert.equal(observed.lastFireUsage, null);
+    const restored = new PruneWindowTrigger(225_000, 60_000);
+    assert.ok(observed);
+    restored.restore(observed);
+    assert.equal(restored.observe(60_000), false);
+    assert.equal(restored.observe(119_400), false,
+      'a restored pending baseline waits for a fresh billed prompt observation');
+    assert.equal(restored.snapshot().baselinePending, false,
+      'the first observation establishes the restored latch baseline');
+  } finally {
+    await env.mount.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an applied high-gain pass keeps the below-bar crossing shortcut', async () => {
+  const env = await mounted({ id: 's-high-gain', window: 225_000, bar: 60_000,
+    minRearmGainRatio: 0.05,
+    answer: '{"4":{"forgetall":true,"summary":"old large read"}}' });
+  try {
+    seedRead(env.session, { turn: 4, callId: 'c4', target: 'large.txt',
+      body: 'old large tool output\n'.repeat(200) });
+    await env.mount.runPrune(env.session);
+    const gain = env.records.records.find(record => record.kind === 'prune-rearm-gain');
+    assert.ok(gain);
+    assert.equal(gain['growthOnly'], false);
+    assert.ok(typeof gain['gainRatio'] === 'number' && gain['gainRatio'] >= 0.05);
+    assert.equal(env.entry.pruneTrigger.observe(59_400), false);
+    assert.equal(env.entry.pruneTrigger.observe(60_000), true);
+  } finally {
+    await env.mount.close();
+  }
+});
+
+test('the minimum re-arm gain is a fraction and can be disabled', () => {
+  assert.equal(resolvePluginConfig({}).pruneMinRearmGainRatio, 0);
+  assert.equal(resolvePluginConfig({ pruneMinRearmGainRatio: 0.05 }).pruneMinRearmGainRatio, 0.05);
+  for (const value of [-0.01, 1.01, Infinity, NaN]) {
+    assert.throws(() => resolvePluginConfig({ pruneMinRearmGainRatio: value }),
+      /pruneMinRearmGainRatio/u);
   }
 });
 

@@ -317,6 +317,8 @@ export interface RacoonsPluginConfig {
    * against the host window; a bar without a window is refused at mount.
    */
   readonly pruneThresholdTokens?: number;
+  /** Minimum estimated request reduction to re-arm on a crossing; 0 disables the guard. */
+  readonly pruneMinRearmGainRatio?: number;
   /**
    * The native-compaction backstop (ISSUE-022 DoD; wired per CRITIC-022 P1-1,
    * 2026-10-24). When on, a host `compaction/end` re-arms the prune latch
@@ -368,6 +370,7 @@ export interface ResolvedRacoonsConfig {
    * latch cannot disagree about what a bar is.
    */
   readonly pruneThresholdTokens: number | null;
+  readonly pruneMinRearmGainRatio: number;
   /**
    * True when a host compaction re-arms the prune latch (ISSUE-022 DoD;
    * CRITIC-022 P1-1). Shipped `true` per owner ruling 2026-10-24: the host's
@@ -704,6 +707,7 @@ export interface RacoonsSessionEntry {
    * until the first usage row arrives.
    */
   billedPromptTokens: number | null;
+  growthOnlyBaselineReady: boolean;
   /**
    * Usage request ids already journaled for this session. One host event is one
    * request, so a row seen twice must not read as two calls; the engine's own
@@ -1119,7 +1123,8 @@ function sameTriggerState(a: PruneWindowTriggerState | null,
   if (a === null || b === null) return a === b;
   return a.lastFireUsage === b.lastFireUsage
     && a.belowSinceFire === b.belowSinceFire
-    && a.baselinePending === b.baselinePending;
+    && a.baselinePending === b.baselinePending
+    && a.growthOnly === b.growthOnly;
 }
 
 /**
@@ -1202,6 +1207,12 @@ export function resolvePluginConfig(raw: RacoonsPluginConfig | undefined,
   // The window alone stays as the deprecated compatibility path; the same
   // validator arms both, so no config value can reach the latch unvalidated.
   const pruneThresholdTokens = resolvePruneThresholdTokens(config.pruneThresholdTokens);
+  const pruneMinRearmGainRatio = config.pruneMinRearmGainRatio === undefined
+    ? 0 : config.pruneMinRearmGainRatio;
+  if (!Number.isFinite(pruneMinRearmGainRatio)
+    || pruneMinRearmGainRatio < 0 || pruneMinRearmGainRatio > 1) {
+    throw new Error('cremator: pruneMinRearmGainRatio must be a number between 0 and 1');
+  }
   // ADR-0078 (ISSUE-611): a bar with no window source is a sizing condition,
   // not a config error, so nothing is refused here. The mount loads, names the
   // condition once (`window-unresolved` with `scope: 'mount'`), and keeps the
@@ -1274,7 +1285,7 @@ export function resolvePluginConfig(raw: RacoonsPluginConfig | undefined,
     episodeNoNewPathSteps, sealMaxLatencyTurns, barBytes,
     minCutFreedBytes, enforcement, recordName,
     anchors, judgeTimeoutMs, crematorStorageRoot, contextWindowTokens,
-    pruneThresholdTokens, nativeCompactionBackstop,
+    pruneThresholdTokens, pruneMinRearmGainRatio, nativeCompactionBackstop,
     floorBytes, entryAskBatchSize, dedupeSupersededByReread, dedupeCallEcho,
     entryAskTrigger, entryAskGrammar, pruneAskGrammar,
   });
@@ -3055,7 +3066,7 @@ export function createRacoonsMount(options: {
         ? (openingRoute?.provider ?? null) : null,
       floorModel: (config.floorBytes === undefined || config.floorBytes === null)
         ? (openingRoute?.model ?? null) : null,
-      billedPromptTokens: null,
+      billedPromptTokens: null, growthOnlyBaselineReady: false,
       entryJudged: new Set<string>(), entryKept: new Set<string>(),
       // ISSUE-406: the first-ask flag is a claim about THIS session's ask
       // history, so a restart restores it from the same durable file the round
@@ -3091,8 +3102,21 @@ export function createRacoonsMount(options: {
     const persistedTrigger = durable === null || forked
       ? null : readPruneTriggerState(durable, journal, sessionId);
     if (persistedTrigger !== null) {
-      entry.pruneTrigger.restore(persistedTrigger);
-      journal('prune-trigger-resumed', { sessionId, ...persistedTrigger });
+      const { growthOnly, growthOnlyRoute, ...baseline } = persistedTrigger;
+      const routeMatches = growthOnlyRoute === undefined
+        || (openingRoute !== null
+          && growthOnlyRoute === openingRoute.provider + '\0' + openingRoute.model);
+      if (config.pruneMinRearmGainRatio === 0) {
+        const lastFireUsage = baseline.lastFireUsage;
+        const threshold = entry.pruneTrigger.threshold;
+        entry.pruneTrigger.restore({ ...baseline,
+          belowSinceFire: lastFireUsage !== null && threshold !== null
+            && lastFireUsage < threshold });
+      } else {
+        entry.pruneTrigger.restore(growthOnly && !routeMatches ? baseline : persistedTrigger);
+      }
+      journal('prune-trigger-resumed', { sessionId, ...baseline,
+        ...(config.pruneMinRearmGainRatio > 0 && growthOnly ? { growthOnly } : {}) });
     }
     sessions.set(sessionId, entry);
     return entry;
@@ -3228,6 +3252,10 @@ export function createRacoonsMount(options: {
     // ISSUE-092: the accepted row is the bar's reading — the host's billed
     // prompt, whole, cached share included.
     entry.billedPromptTokens = read.usage.inputTokens;
+    const triggerState = entry.pruneTrigger.snapshot();
+    if (triggerState.growthOnly && triggerState.baselinePending) {
+      entry.growthOnlyBaselineReady = true;
+    }
     journal('usage-reconciled', { sessionId: session.id, seq: event.seq, requestId,
       revision: measured.revision,
       estimatedInputTokens: measured.inputTokens,
@@ -4674,6 +4702,7 @@ export function createRacoonsMount(options: {
     // honest one: an unsettled pass is an error, never a success.
     let card: ReturnType<typeof openAskCard> | null = null;
     let pruneWindowOpen = false;
+    let growthOnly = false;
     let cardText: { kind: 'success' | 'error'; text: string } =
       { kind: 'error', text: 'the prune pass did not settle' };
     passRunning.add(session.id);
@@ -4804,6 +4833,14 @@ export function createRacoonsMount(options: {
           message: 'prune ask refused: surface-generation-changed' });
         return null;
       }
+      // Compare the same estimated request (including a fixed prefix) on both
+      // sides of apply. Billed usage is one step stale and is only the latch meter.
+      const gainFloor = config.pruneMinRearmGainRatio;
+      const prefix = gainFloor > 0
+        ? mainWire.last(entry.sessionId)?.wire
+          ?? hostSeedPrefix(session, entry.sessionId,
+            Array.isArray(session.surface?.nodes) ? session.surface.nodes : [])
+        : null;
       const applied = await applyPrunePass({ sessionId: entry.sessionId, engine: entry.engine,
         application: outcome.application, round: outcome.plan.round,
         windowTokens: entry.windowTokens, journal,
@@ -4814,6 +4851,25 @@ export function createRacoonsMount(options: {
       // ISSUE-436: the pass's applied row supersedes the crash-window receipt.
       if (applied !== null && applied.status === 'applied') {
         collectSettledReceipt(entry, applied.intentId);
+        if (gainFloor > 0 && entry.compactionGeneration === passGeneration) {
+          try {
+            const after = await entry.port.snapshot();
+            if (entry.compactionGeneration === passGeneration) {
+              const beforeTokens = estimateContent(estimateMeter, snapshot, null, prefix).totalTokens;
+              const afterTokens = estimateContent(estimateMeter, after, null, prefix).totalTokens;
+              if (beforeTokens > 0) {
+                const gainRatio = Math.max(0, beforeTokens - afterTokens) / beforeTokens;
+                growthOnly = gainRatio < gainFloor;
+                journal('prune-rearm-gain', { sessionId: entry.sessionId, round: entry.pruneRounds,
+                  beforeTokens, afterTokens, gainRatio, gainFloor, growthOnly });
+              }
+            }
+          } catch {
+            // Gain telemetry must never turn a committed apply into a failed pass.
+            journal('prune-rearm-gain', { sessionId: entry.sessionId, round: entry.pruneRounds,
+              reason: 'estimate-unavailable' });
+          }
+        }
       }
       // The command card counts what the apply leg actually landed: a pass the
       // engine skipped (record-only, nothing planned) removed nothing, whatever
@@ -4877,7 +4933,11 @@ export function createRacoonsMount(options: {
       // re-arm bar of NEW growth past what the pass left, or a below-bar
       // excursion (ADR-0050 Amendment 2026-11-18). One pass (or one throw) can
       // no longer close the latch for the rest of the session.
-      entry.pruneTrigger.notePassCompleted();
+      const route = growthOnly ? resolveRoute(entry.host ?? session) : null;
+      const growthOnlyRoute = route === null ? undefined
+        : route.provider + '\0' + route.model;
+      entry.pruneTrigger.notePassCompleted(growthOnly, growthOnlyRoute);
+      entry.growthOnlyBaselineReady = false;
       // The round and the re-armed latch persist together (ISSUE-022 chunk 6;
       // ISSUE-336): the ordinal was consumed in memory above, so it lands even
       // when the pass threw. A write failure is journaled inside and never
@@ -5293,7 +5353,21 @@ export function createRacoonsMount(options: {
     const windowReady = config.contextWindowTokens !== null || entry.windowTokens !== null;
     const reading = entry.pruneTrigger.enabled && windowReady
       ? entry.billedPromptTokens ?? estimate.totalTokens : null;
-    const crossed = reading !== null && entry.pruneTrigger.observe(reading);
+    const pending = reading !== null && config.pruneMinRearmGainRatio > 0
+      ? entry.pruneTrigger.snapshot() : null;
+    const awaitingFreshBaseline = pending?.growthOnly === true && pending.baselinePending
+      && !entry.growthOnlyBaselineReady;
+    const crossed = reading !== null && !awaitingFreshBaseline && entry.pruneTrigger.observe(reading);
+    if (!awaitingFreshBaseline && pending?.growthOnly === true && pending.baselinePending) {
+      entry.growthOnlyBaselineReady = false;
+    }
+    if (pending?.growthOnly && pending.baselinePending) {
+      const target = targets.get(entry.sessionId);
+      if (target !== undefined) {
+        writePruneRound(target, entry.pruneRounds, journal, entry.sessionId,
+          entry.pruneTrigger.snapshot());
+      }
+    }
     // The automatic prune trigger (ISSUE-022 chunk 6; ADR-0050 decision 1–3):
     // the SAME seam as the command, one boundary later. The latch fires on a
     // crossing and re-arms when a pass ends or a compaction lands (CRITIC-022

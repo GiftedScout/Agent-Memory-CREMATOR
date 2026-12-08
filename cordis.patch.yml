@@ -18,6 +18,7 @@
         enforcement: apply
         contextWindowTokens: 400000
         pruneThresholdTokens: 60000
+        pruneMinRearmGainRatio: 0.05
         entryAskTrigger: { mode: 'off' }
         nativeCompactionBackstop: true
     # Bare name: dsh's client-module scanner skips subpath rows.
